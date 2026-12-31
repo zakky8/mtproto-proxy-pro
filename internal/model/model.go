@@ -2,10 +2,11 @@
 package model
 
 import (
+	"cmp"
 	"fmt"
 	"net"
 	"net/url"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -17,11 +18,8 @@ const (
 	TypeEE    = "ee"    // ee-prefixed, FakeTLS (embeds an SNI domain)
 )
 
-// Verification statuses, ordered weakest to strongest.
-const (
-	StatusReachable   = "reachable"    // DNS + TCP connect succeeded
-	StatusHandshakeOK = "handshake_ok" // additionally passed a protocol probe
-)
+// StatusOK is the only status in the published list: Telegram answered through the proxy in every round.
+const StatusOK = "telegram_ok"
 
 // Proxy is one MTProto proxy and everything we learned about it.
 type Proxy struct {
@@ -33,31 +31,19 @@ type Proxy struct {
 	LatencyMS   int    `json:"latency_ms"`
 	Status      string `json:"status"`
 	LastChecked string `json:"last_checked_utc"`
-	UptimePct   int    `json:"uptime_pct,omitempty"`
+	ReplyMS     int    `json:"reply_ms"`             // time until an answer of Telegram arrived through the proxy
+	AliveSince  string `json:"alive_since"`          // first day of the unbroken series of good weekly tests
+	Weeks       int    `json:"weeks"`                // full weeks since then
+	Tests       int    `json:"tests"`                // how often Telegram was asked through this proxy
+	TestsOK     int    `json:"tests_ok"`             // how often the right answer came back
+	UptimePct   int    `json:"uptime_pct,omitempty"` // the same in percent
+	Life        int    `json:"life"`                 // 0-100: how likely the proxy lives on (package life)
 	Link        string `json:"link"`
+	IP          string `json:"-"` // only while a run is going on
 
-	// ReachableFrom lists ISO-3166 codes of censored countries from which this
-	// proxy tested TCP-reachable (via in-country probes). Empty means untested
-	// from inside censored networks — NOT that it is blocked.
+	// ReachableFrom lists the censored countries (ISO codes) from which a computer inside could open
+	// the port. Empty means not tested from inside, not blocked.
 	ReachableFrom []string `json:"reachable_from,omitempty"`
-	// Resilience is a 0-100 heuristic for how likely the proxy is to survive
-	// DPI-based censorship (FakeTLS on 443, valid SNI, in-country reachability).
-	Resilience int `json:"resilience"`
-}
-
-// CensoredCountries are the ISO codes we treat as actively blocking/throttling
-// Telegram (2026), used for in-country reachability testing and UI guidance.
-// Grounded in OONI/Access Now/Freedom House reporting (see docs).
-var CensoredCountries = []string{"IR", "RU", "CN", "TM", "VN", "VE", "PK", "BY", "UZ", "MM"}
-
-// IsCensored reports whether cc is in CensoredCountries.
-func IsCensored(cc string) bool {
-	for _, c := range CensoredCountries {
-		if c == cc {
-			return true
-		}
-	}
-	return false
 }
 
 // Key uniquely identifies a proxy for dedup purposes.
@@ -83,6 +69,14 @@ func (p Proxy) query() string {
 	return "server=" + url.QueryEscape(p.Server) +
 		"&port=" + strconv.Itoa(p.Port) +
 		"&secret=" + p.Secret
+}
+
+// PlainKey is the secret without its form: 32 characters that are the same for all disguises of one proxy.
+func (p Proxy) PlainKey() string {
+	if p.Type != TypePlain && len(p.Secret) >= 34 {
+		return p.Secret[2:34]
+	}
+	return p.Secret
 }
 
 // FakeTLSDomain decodes the SNI domain embedded in an ee (FakeTLS) secret, if present.
@@ -154,13 +148,14 @@ func validSecret(s string) bool {
 	return true
 }
 
-// ClassifySecret returns the secret type tag.
+// ClassifySecret returns the secret type tag. The length decides together with the first byte:
+// a plain secret of 32 characters may start with "dd" or "ee" by chance.
 func ClassifySecret(secret string) string {
 	s := strings.ToLower(secret)
 	switch {
-	case strings.HasPrefix(s, "ee"):
+	case len(s) > 34 && strings.HasPrefix(s, "ee"):
 		return TypeEE
-	case strings.HasPrefix(s, "dd"):
+	case len(s) == 34 && strings.HasPrefix(s, "dd"):
 		return TypeDD
 	default:
 		return TypePlain
@@ -207,71 +202,28 @@ func isPlausibleDomain(d string) bool {
 	return true
 }
 
-// ComputeResilience sets Resilience from the proxy's type, port, SNI, status, and
-// observed in-country reachability. It is a heuristic, not a guarantee.
-func (p *Proxy) ComputeResilience() {
-	score := 0
-	switch p.Type {
-	case TypeEE:
-		score += 55 // FakeTLS — the only DPI-survivable mode
-	case TypeDD:
-		score += 25
-	default:
-		score += 8 // plain — fingerprinted by entropy analysis
-	}
-	if p.Type == TypeEE && p.FakeTLSDomain() != "" {
-		score += 15 // carries a real SNI to front behind
-	}
-	if p.Port == 443 {
-		score += 12 // blends with normal HTTPS
-	}
-	if p.Status == StatusHandshakeOK {
-		score += 8
-	}
-	score += len(p.ReachableFrom) * 6 // proven reachable from inside censored networks
-	if score > 100 {
-		score = 100
-	}
-	p.Resilience = score
-}
-
-// IsCensorshipResistant reports whether the proxy is a good candidate for
-// blocked countries: proven reachable from a censored network, or structurally
-// resistant (FakeTLS on 443 with a real SNI domain).
+// IsCensorshipResistant reports whether the proxy is a good candidate for blocked countries: its port
+// was open from inside one, or it has the form that is hardest to block (FakeTLS on 443 with a real website).
 func (p Proxy) IsCensorshipResistant() bool {
-	if len(p.ReachableFrom) > 0 {
-		return true
-	}
-	return p.Type == TypeEE && p.Port == 443 && p.FakeTLSDomain() != ""
+	return len(p.ReachableFrom) > 0 || p.Port == 443 && p.FakeTLSDomain() != ""
 }
 
-// SortByResilience returns proxies ordered most-resilient first (latency breaks ties).
-func SortByResilience(in []Proxy) []Proxy {
-	out := append([]Proxy(nil), in...)
-	sort.SliceStable(out, func(i, j int) bool {
-		if out[i].Resilience != out[j].Resilience {
-			return out[i].Resilience > out[j].Resilience
-		}
-		return out[i].LatencyMS < out[j].LatencyMS
+// SortByLife returns the proxies with the best chance of a long life first. The faster one wins a draw.
+func SortByLife(in []Proxy) []Proxy {
+	return sorted(in, func(a, b Proxy) int {
+		return cmp.Or(b.Life-a.Life, a.ReplyMS-b.ReplyMS, strings.Compare(a.Key(), b.Key()))
 	})
-	return out
 }
 
-// SortByLatency returns proxies ordered fastest-first (handshake_ok preferred on ties).
+// SortByLatency returns the fastest first.
 func SortByLatency(in []Proxy) []Proxy {
-	out := append([]Proxy(nil), in...)
-	sort.SliceStable(out, func(i, j int) bool {
-		if out[i].LatencyMS != out[j].LatencyMS {
-			return out[i].LatencyMS < out[j].LatencyMS
-		}
-		return statusRank(out[i].Status) > statusRank(out[j].Status)
+	return sorted(in, func(a, b Proxy) int {
+		return cmp.Or(a.LatencyMS-b.LatencyMS, b.Life-a.Life, strings.Compare(a.Key(), b.Key()))
 	})
-	return out
 }
 
-func statusRank(s string) int {
-	if s == StatusHandshakeOK {
-		return 1
-	}
-	return 0
+func sorted(in []Proxy, by func(a, b Proxy) int) []Proxy {
+	out := slices.Clone(in)
+	slices.SortFunc(out, by)
+	return out
 }

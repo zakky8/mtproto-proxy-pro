@@ -1,79 +1,81 @@
-name: Update proxies
+name: Proxy list
 
-# Builds the verified proxy lists and DEPLOYS them straight to GitHub Pages as an
-# artifact. The lists are never committed to git, so the high-entropy proxy secrets
-# (public Telegram proxy parameters, not credentials) never enter the repository and
-# secret scanners have nothing to flag. This also removes the auto-commit push that
-# could race and fail.
-
+# Once a week all proxies are tested and the site is published, about 15 minutes.
+# A change of the page or the program publishes the site again with the list that is
+# already online, about one minute. Nothing runs on pull requests.
+# After 60 days without a commit GitHub switches the timer off and sends an email. "Enable workflow" turns it on again.
 on:
-  # schedule:
-  #   - cron: "17 */6 * * *" # every 6 hours
-  workflow_dispatch: # manual run button
+  schedule:
+    - cron: "17 3 * * 1" # Mondays, 03:17 UTC
+  workflow_dispatch:
+    inputs:
+      what:
+        description: "list: test everything and publish. page: keep the list. trial: short test, publish nothing"
+        type: choice
+        options: [list, page, trial]
+        default: list
   push:
     branches: [main]
-    paths: # redeploy when the engine, sources, or static site change
-      - "cmd/**"
-      - "internal/**"
-      - "sources.txt"
-      - "docs/**"
-      - ".github/workflows/update.yml"
+    paths: ["cmd/**", "internal/**", "sources.txt", "go.mod", ".github/workflows/update.yml"]
 
-# No contents:write needed — nothing is committed back to the repo.
-permissions:
-  contents: read
-  pages: write
-  id-token: write
+permissions: {}
 
 concurrency:
   group: pages
   cancel-in-progress: false
 
 jobs:
-  build-deploy:
-    runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    env:
+      WHAT: ${{ inputs.what || (github.event_name == 'schedule' && 'list') || 'page' }}
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          go-version: "1.22"
-          cache: false # no module dependencies (no go.sum)
-
-      - name: Cache GeoIP dataset
-        uses: actions/cache@v4
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          path: data
-          key: geoip-dbip-country-v1
-
-      - name: Restore uptime history
-        uses: actions/cache@v4
+          go-version: stable
+          cache: false # the program uses only the standard library
+      - run: go vet ./... && go test ./...
+      - name: Memory of version 1, until the site carries its own
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .state
-          key: uptime-state-${{ github.run_id }}
-          restore-keys: |
-            uptime-state-
-
-      - name: Build
-        run: go build -o tgproxy ./cmd/tgproxy
-
-      - name: Generate lists (+ in-country reachability)
-        run: ./tgproxy --concurrency 250 --timeout 6s --reach --reach-sample 60 --out docs --docs docs
-
-      - name: Refresh sitemap lastmod
+          key: uptime-state-none
+          restore-keys: uptime-state-
+      - name: Build the list and the site
         run: |
-          today="$(date -u +%F)"
-          sed -i -E "s#<lastmod>[^<]*</lastmod>#<lastmod>${today}</lastmod>#" docs/sitemap.xml
-
-      - uses: actions/configure-pages@v5
-
-      - uses: actions/upload-pages-artifact@v3
+          case "$WHAT" in
+            list)  go run ./cmd/tgproxy ;;
+            page)  go run ./cmd/tgproxy -page-only ;;
+            trial) go run ./cmd/tgproxy -rounds 2 -gap 30s -reach 14 -min 1 ;;
+          esac
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
-          path: docs
+          path: public
+          retention-days: 3
 
-      - name: Deploy to GitHub Pages
-        id: deploy
-        uses: actions/deploy-pages@v4
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/main' && inputs.what != 'trial'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.first.outputs.page_url || steps.second.outputs.page_url }}
+    steps:
+      - id: first
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+        continue-on-error: true
+      - if: steps.first.outcome == 'failure' # now and then GitHub does not find its own package at once
+        run: sleep 90
+      - id: second
+        if: steps.first.outcome == 'failure'
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

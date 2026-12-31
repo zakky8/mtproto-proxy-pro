@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="{{.T.Lang}}" dir="{{.T.Dir}}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src '{{.StyleHash}}'; img-src 'self' data:; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>{{.T.Title}}</title>
+<meta name="description" content="{{.T.Description}}">
+<link rel="canonical" href="{{.Address}}{{.T.Path}}">
+{{range .All}}<link rel="alternate" hreflang="{{.Lang}}" href="{{$.Address}}{{.Path}}">
+{{end}}<link rel="alternate" hreflang="x-default" href="{{.Address}}">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#060607">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="MTProto Proxy Pro">
+<meta property="og:title" content="{{.T.Title}}">
+<meta property="og:description" content="{{.T.Description}}">
+<meta property="og:url" content="{{.Address}}{{.T.Path}}">
+<meta property="og:image" content="{{.Address}}share.jpg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="{{.Root}}favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="{{.Root}}icon-180.png">
+<link rel="manifest" href="{{.Root}}app.webmanifest">
+<link rel="preload" href="{{.Root}}page.json" as="fetch" crossorigin>
+<style>{{.Style}}</style>
+<script type="module" src="{{.Root}}{{.JS}}"></script>
+<script type="application/ld+json">{{.Data}}</script>
+</head>
+<body>
+<a class="skip" href="#list">{{.List}}</a>
+<header class="bar">
+<a class="mark" href="{{.Root}}{{.T.Path}}" lang="en" dir="ltr"><svg viewBox="0 0 20 20" width="20" height="20" aria-hidden="true"><path d="M0 0h6v6H0zM7 0h6v6H7zM0 7h6v6H0zM14 7h6v6h-6zM7 14h6v6H7zM14 14h6v6h-6z"/></svg>MTProto Proxy Pro</a>
+<nav aria-label="{{.T.Language}}">{{range .All}}<a href="{{$.Root}}{{.Path}}" lang="{{.Lang}}" hreflang="{{.Lang}}" aria-label="{{.Name}}"{{if eq .Lang $.T.Lang}} aria-current="page"{{end}}><span>{{.Name}}</span></a>{{end}}</nav>
+</header>
+<main>
+<section class="top">
+<div class="say">
+<h1>{{.T.H1}}</h1>
+<p class="lead">{{.T.Lead}}</p>
+<div class="where live"><label for="where">{{.T.Where}}</label><select id="where"><option value="">{{.T.Anywhere}}</option>{{range .Blocked}}<option value="{{.Code}}">{{.Name}}</option>{{end}}<option value="??">{{.T.Other}}</option></select></div>
+</div>
+{{with index .Best 0}}<section class="card" id="card" aria-labelledby="c-name">
+<h2 id="c-name">{{.Name}}</h2>
+<p class="server" id="c-server" dir="ltr">{{.Server}}:{{.Port}}</p>
+<div class="keys"><a class="key go" id="c-go" href="{{.App}}">{{$.T.Connect}}</a><button type="button" class="key live" id="c-next">{{$.T.Next}}</button><button type="button" class="key live" id="c-copy" data-link="{{.HTTPSLink}}">{{$.T.Copy}}</button></div>
+<dl><div><dt>{{$.T.Life}}</dt><dd><span class="life l{{blocks .Life}}" id="c-life" role="img" aria-label="{{.Bar}}"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span></dd></div><div><dt>{{$.T.Weeks}}</dt><dd id="c-weeks">{{.Age}}</dd></div><div><dt>{{$.T.Tests}}</dt><dd id="c-tests">{{.Passed}}</dd></div><div><dt>{{$.T.Answer}}</dt><dd id="c-answer">{{.Time}}</dd></div><div><dt>{{$.T.Mask}}</dt><dd id="c-mask" dir="auto">{{.Mask}}</dd></div><div id="c-in"{{if not .Inside}} hidden{{end}}><dt>{{$.T.Inside}}</dt><dd id="c-inside">{{.Inside}}</dd></div></dl>
+<p class="hint">{{$.T.Hint}}</p>
+<p class="sr" role="status" id="c-say"></p>
+</section>{{end}}
+</section>
+<section class="field">
+<canvas id="wall" aria-hidden="true"></canvas>
+<p class="note">{{.Wall}}</p>
+</section>
+<section class="list" id="list" aria-labelledby="h-list">
+<div class="head"><div><h2 id="h-list">{{.List}}</h2><p class="note" id="day" data-day="{{.Generated}}" data-text="{{.T.Updated}}">{{.When}}</p></div><div class="sort live"><label for="sort">{{.T.Sort}}</label><select id="sort"><option value="life">{{.T.ByLife}}</option><option value="answer">{{.T.ByAnswer}}</option><option value="country">{{.T.ByCountry}}</option></select></div></div>
+<table>
+<thead><tr><th scope="col">{{.T.Country}}</th><th scope="col">{{.T.Life}}</th><th scope="col">{{.T.Weeks}}</th><th scope="col">{{.T.Tests}}</th><th scope="col">{{.T.Answer}}</th><th scope="col">{{.T.Inside}}</th><td></td></tr></thead>
+<tbody id="rows">{{range .Best}}
+<tr><th scope="row"><span class="r-name">{{.Name}}</span><span class="r-server" dir="ltr">{{.Server}}:{{.Port}}</span></th><td class="r-life"><span class="life l{{blocks .Life}}" role="img" aria-label="{{.Bar}}"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span></td><td{{if .Weeks}} data-l="{{$.T.Weeks}}"{{end}} class="r-weeks">{{.Age}}</td><td data-l="{{$.T.Tests}}" class="r-tests">{{.Passed}}</td><td data-l="{{$.T.Answer}}" class="r-answer">{{.Time}}</td><td data-l="{{$.T.Inside}}" class="r-in">{{.Inside}}</td><td class="r-go"><a class="key small" href="{{.App}}" aria-label="{{$.T.Connect}}: {{.Server}}:{{.Port}}">{{$.T.Open}}</a></td></tr>{{end}}
+</tbody>
+</table>
+<button type="button" class="key live" id="more">{{.T.More}}</button>
+</section>
+<section class="how" aria-labelledby="h-how">
+<div><h2 id="h-how">{{.T.How}}</h2>
+<ol>{{range .Steps}}<li>{{.}}</li>{{end}}</ol>
+<p>{{.T.HowEnd}}</p></div>
+<div class="path" id="path" aria-hidden="true"><svg viewBox="0 0 520 150"><defs><g id="s"><path d="M0 0h22v22H0zM25 0h22v22H25zM50 0h22v22H50zM0 25h22v22H0zM25 25h22v22H25zM50 25h22v22H50zM0 50h22v22H0zM25 50h22v22H25zM50 50h22v22H50z"/></g></defs><use href="#s" class="a"/><path class="d" d="M90 32h8v8h-8zM118 32h8v8h-8zM146 32h8v8h-8zM174 32h8v8h-8zM202 32h8v8h-8zM314 32h8v8h-8zM342 32h8v8h-8zM370 32h8v8h-8zM398 32h8v8h-8zM426 32h8v8h-8z"/><use href="#s" x="224" class="b"/><use href="#s" x="448" class="c"/><path class="ask" d="M27 27h18v18H27z"/><path class="t" d="M0 112h22v22H0zM25 112h22v22H25zM50 112h22v22H50z"/><path class="t1" d="M0 112h22v22H0z"/><path class="t2" d="M25 112h22v22H25z"/><path class="t3" d="M50 112h22v22H50z"/></svg><p><span>{{.T.Program}}</span><span>{{.T.Proxy}}</span><span>{{.T.Telegram}}</span></p></div>
+</section>
+<section class="more">
+<div><h2>{{.T.Safe}}</h2>{{range .T.SafeText}}<p>{{.}}</p>{{end}}</div>
+<div><h2>{{.T.Fail}}</h2>{{range .T.FailText}}<p>{{.}}</p>{{end}}</div>
+<div><h2>{{.T.Off}}</h2>{{range .T.OffText}}<p>{{.}}</p>{{end}}</div>
+<div><h2 id="files">{{.T.Files}}</h2><p>{{.T.FilesText}}</p><ul><li><a href="{{.Root}}all_proxies.txt">{{.T.FileAll}}</a></li><li><a href="{{.Root}}censorship_resistant.txt">{{.T.FileBlocked}}</a></li><li><a href="{{.Root}}proxies.json">{{.T.FileJSON}}</a></li></ul></div>
+</section>
+</main>
+<footer><p>{{.T.Privacy}}</p><p><a href="https://teamzakky.com/mtproto-proxy-pro">{{.T.Made}}</a><a href="https://github.com/zakky8/mtproto-proxy-pro">{{.T.Source}}</a><a href="https://db-ip.com/">{{.T.Geo}}</a><a href="https://ooni.org/">{{.T.OONI}}</a></p></footer>
+<script type="application/json" id="texts">{{.Script}}</script>
+</body>
+</html>

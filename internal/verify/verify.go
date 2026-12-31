@@ -1,120 +1,112 @@
-// Package verify checks whether a candidate proxy is actually reachable and, where
-// possible, that it speaks the expected protocol — measuring latency along the way.
-//
-// We deliberately do NOT claim a proxy "works end to end" (that would require relaying
-// a full MTProto session to a Telegram DC). We report exactly what we observed:
-//
-//	reachable    - DNS resolved and a TCP connection was established (RTT measured)
-//	handshake_ok - additionally completed a TLS handshake for an ee/FakeTLS secret
+// Package verify tests proxies: it connects to each one and asks Telegram a question through it (package mtproxy).
 package verify
 
 import (
 	"context"
-	"crypto/tls"
+	"errors"
 	"net"
+	"net/netip"
 	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/zakky8/mtproto-proxy-pro/internal/model"
+	"github.com/zakky8/mtproto-proxy-pro/internal/mtproxy"
 )
 
-// Result is the outcome of verifying one proxy.
+// Steps say how far a proxy got. Only the last one counts as working.
+const (
+	StepSecret  = "bad secret"
+	StepName    = "name not found"
+	StepPrivate = "not a public address"
+	StepConnect = "port closed"
+	StepFront   = "only the disguise answers"
+	StepReply   = "no reply from Telegram"
+	StepOK      = "Telegram answered"
+)
+
+// Result is the outcome of one test.
 type Result struct {
-	OK        bool
-	Status    string
-	LatencyMS int
-	IP        net.IP // resolved address, for geo lookup
+	Step      string
+	ConnectMS int    // time to open the connection
+	ReplyMS   int    // time until the answer of Telegram was complete
+	IP        net.IP // for the country
 }
 
-// Options tunes a verification run.
+// OK reports whether Telegram answered through the proxy.
+func (r Result) OK() bool { return r.Step == StepOK }
+
+// Options of a round.
 type Options struct {
 	Concurrency int
-	Timeout     time.Duration
+	Timeout     time.Duration // for one proxy, all steps together
+	AllowLocal  bool          // tests only: also addresses of this computer
 }
 
-func (o Options) withDefaults() Options {
-	if o.Concurrency <= 0 {
-		o.Concurrency = 150
-	}
-	if o.Timeout <= 0 {
-		o.Timeout = 6 * time.Second
-	}
-	return o
-}
-
-// Many verifies proxies on a bounded worker pool. The returned slice is index-aligned
-// with the input. progress, if non-nil, is called after each check with (done, total).
-func Many(ctx context.Context, proxies []model.Proxy, opts Options, progress func(done, total int)) []Result {
-	opts = opts.withDefaults()
-	results := make([]Result, len(proxies))
-	sem := make(chan struct{}, opts.Concurrency)
+// Round tests every proxy once. The results have the order of the input.
+func Round(ctx context.Context, proxies []model.Proxy, o Options, progress func(done int)) []Result {
+	results, jobs := make([]Result, len(proxies)), make(chan int)
+	var done atomic.Int64
 	var wg sync.WaitGroup
-	var done int64
-
-	for i := range proxies {
-		wg.Add(1)
-		sem <- struct{}{}
-		go func(i int) {
-			defer wg.Done()
-			defer func() { <-sem }()
-			results[i] = One(ctx, proxies[i], opts.Timeout)
-			if progress != nil {
-				progress(int(atomic.AddInt64(&done, 1)), len(proxies))
+	for range min(max(o.Concurrency, 1), max(len(proxies), 1)) {
+		wg.Go(func() {
+			for i := range jobs {
+				results[i] = One(ctx, proxies[i], o)
+				if n := int(done.Add(1)); progress != nil {
+					progress(n)
+				}
 			}
-		}(i)
+		})
 	}
+	for i := range proxies {
+		jobs <- i
+	}
+	close(jobs)
 	wg.Wait()
 	return results
 }
 
-// One verifies a single proxy.
-func One(ctx context.Context, p model.Proxy, timeout time.Duration) Result {
-	ip := resolve(ctx, p.Server, timeout)
-	if ip == nil {
-		return Result{}
-	}
-	addr := net.JoinHostPort(ip.String(), strconv.Itoa(p.Port))
-
-	dialer := net.Dialer{Timeout: timeout}
-	start := time.Now()
-	conn, err := dialer.DialContext(ctx, "tcp", addr)
+// One tests a single proxy.
+func One(ctx context.Context, p model.Proxy, o Options) Result {
+	secret, err := mtproxy.ParseSecret(p.Secret)
 	if err != nil {
-		return Result{}
+		return Result{Step: StepSecret}
 	}
-	rtt := time.Since(start)
+	ctx, cancel := context.WithTimeout(ctx, o.Timeout)
+	defer cancel()
+	ip := resolve(ctx, p.Server)
+	if ip == nil {
+		return Result{Step: StepName}
+	}
+	if !o.AllowLocal && !public(ip) {
+		return Result{Step: StepPrivate}
+	}
+	start := time.Now()
+	conn, err := new(net.Dialer).DialContext(ctx, "tcp", net.JoinHostPort(ip.String(), strconv.Itoa(p.Port)))
+	if err != nil {
+		return Result{Step: StepConnect, IP: ip}
+	}
 	defer conn.Close()
-
-	res := Result{
-		OK:        true,
-		Status:    model.StatusReachable,
-		LatencyMS: int(rtt.Milliseconds()),
-		IP:        ip,
+	r := Result{Step: StepOK, IP: ip, ConnectMS: int(time.Since(start).Milliseconds())}
+	if err := mtproxy.Check(ctx, conn, secret); errors.Is(err, mtproxy.ErrFront) {
+		r.Step = StepFront
+	} else if err != nil {
+		r.Step = StepReply
 	}
-
-	// For FakeTLS (ee) proxies, a completed TLS handshake to the fronted SNI is a strong
-	// signal the proxy is live and speaking the protocol.
-	if domain := p.FakeTLSDomain(); domain != "" {
-		if tlsHandshake(ctx, conn, domain, timeout) {
-			res.Status = model.StatusHandshakeOK
-		}
-	}
-	return res
+	r.ReplyMS = int(time.Since(start).Milliseconds())
+	return r
 }
 
-func resolve(ctx context.Context, host string, timeout time.Duration) net.IP {
-	host = trimDot(host)
+func resolve(ctx context.Context, host string) net.IP {
 	if ip := net.ParseIP(host); ip != nil {
 		return ip
 	}
-	rctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	ips, err := net.DefaultResolver.LookupIP(rctx, "ip", host)
+	ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
 	if err != nil || len(ips) == 0 {
 		return nil
 	}
-	for _, ip := range ips { // prefer IPv4 for geo + connectivity
+	for _, ip := range ips { // the country list knows IPv4 only
 		if ip.To4() != nil {
 			return ip
 		}
@@ -122,20 +114,22 @@ func resolve(ctx context.Context, host string, timeout time.Duration) net.IP {
 	return ips[0]
 }
 
-func tlsHandshake(ctx context.Context, conn net.Conn, sni string, timeout time.Duration) bool {
-	_ = conn.SetDeadline(time.Now().Add(timeout))
-	defer conn.SetDeadline(time.Time{})
-	tc := tls.Client(conn, &tls.Config{
-		ServerName:         sni,
-		InsecureSkipVerify: true, // we only care that it completes a TLS handshake
-		MinVersion:         tls.VersionTLS12,
-	})
-	return tc.HandshakeContext(ctx) == nil
+var special = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"), netip.MustParsePrefix("100.64.0.0/10"), netip.MustParsePrefix("192.0.0.0/24"), netip.MustParsePrefix("192.0.2.0/24"),
+	netip.MustParsePrefix("198.18.0.0/15"), netip.MustParsePrefix("198.51.100.0/24"), netip.MustParsePrefix("203.0.113.0/24"), netip.MustParsePrefix("240.0.0.0/4"),
+	netip.MustParsePrefix("64:ff9b::/96"), netip.MustParsePrefix("2001:db8::/32"),
 }
 
-func trimDot(s string) string {
-	for len(s) > 0 && s[len(s)-1] == '.' {
-		s = s[:len(s)-1]
+// public keeps a poisoned list from sending us to the network of the machine that runs the test.
+func public(ip net.IP) bool {
+	a, ok := netip.AddrFromSlice(ip)
+	if a = a.Unmap(); !ok || !a.IsGlobalUnicast() || a.IsPrivate() {
+		return false
 	}
-	return s
+	for _, p := range special {
+		if p.Contains(a) {
+			return false
+		}
+	}
+	return true
 }

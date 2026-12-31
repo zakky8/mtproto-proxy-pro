@@ -12,6 +12,7 @@ func TestLineFormats(t *testing.T) {
 		{"tme link", "https://t.me/proxy?server=host.example&port=8888&secret=" + hex32(), 1},
 		{"triplet colon", "1.2.3.4:443:" + hex32(), 1},
 		{"triplet space", "host.example 443 dd" + hex32(), 1},
+		{"base64 link", "tg://proxy?server=host.example&port=443&secret=7gEjRWeJq83vASNFZ4mrze9leGFtcGxlLmNvbQ", 1},
 		{"comment", "# just a comment", 0},
 		{"junk", "this is not a proxy", 0},
 		{"short secret", "1.2.3.4:443:abcd", 0},
@@ -49,3 +50,37 @@ func TestTextDedupes(t *testing.T) {
 
 // hex32 returns a 32-char hex secret.
 func hex32() string { return "0123456789abcdef0123456789abcdef" }
+
+func TestSecretForms(t *testing.T) {
+	want := "ee" + hex32() + "6578616d706c652e636f6d"
+	for _, s := range []string{want, "EE" + hex32() + "6578616D706C652E636F6D", "7gEjRWeJq83vASNFZ4mrze9leGFtcGxlLmNvbQ", "7gEjRWeJq83vASNFZ4mrze9leGFtcGxlLmNvbQ=="} {
+		if got := hexSecret(s); got != want {
+			t.Errorf("%q became %q", s, got)
+		}
+	}
+	if got := hexSecret("3QEjRWeJq83vASNFZ4mrze8"); got != "dd"+hex32() {
+		t.Errorf("dd in base64 became %q", got)
+	}
+	if len(Line("tg://proxy?server=h.example&port=443&secret=hello-this-is-no-secret-at-all")) != 0 {
+		t.Error("plain words were taken for a secret")
+	}
+}
+
+func TestMoreForms(t *testing.T) {
+	const want = "0123456789abcdef0123456789abcdef"
+	for name, line := range map[string]string{
+		"without https":      "join t.me/proxy?server=a.example&port=443&secret=" + want,
+		"telegram.me":        "https://telegram.me/proxy?server=a.example&port=443&secret=" + want,
+		"plain key, base64":  "tg://proxy?server=a.example&port=443&secret=ASNFZ4mrze8BI0VniavN7w",
+		"plain key, padding": "tg://proxy?server=a.example&port=443&secret=ASNFZ4mrze8BI0VniavN7w==",
+	} {
+		if got := Line(line); len(got) != 1 || got[0].Secret != want || got[0].Server != "a.example" {
+			t.Errorf("%s: %+v", name, got)
+		}
+	}
+	for _, line := range []string{"https://not-t.me.example/proxy?server=a.example&port=443&secret=" + want[:30], "tg://proxy?server=a.example&port=443&secret=ASNFZ4mrze8"} {
+		if got := Line(line); len(got) != 0 {
+			t.Errorf("%s was accepted: %+v", line, got)
+		}
+	}
+}

@@ -10,6 +10,9 @@ and is licensed under the Creative Commons Attribution 4.0 International
 License (CC-BY-4.0): https://creativecommons.org/licenses/by/4.0/
 Attribution: https://db-ip.com
 
+The countries that block Telegram are taken from the public measurements of
+OONI, the Open Observatory of Network Interference: https://ooni.org
+
 The proxies listed by this project are public MTProto proxies aggregated from
 open sources. This project does not operate them and makes no warranty as to
 their availability, security, or performance.

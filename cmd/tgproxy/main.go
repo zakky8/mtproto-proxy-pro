@@ -1,246 +1,341 @@
-// Command tgproxy collects public Telegram MTProto proxies, verifies them, geo-locates
-// and latency-ranks them, and publishes clean multi-format lists plus the website's JSON.
+// Command tgproxy builds the list of Telegram proxies and its website.
 //
-// Usage:
+//	tgproxy                 collect, test in three rounds, write everything into public/
+//	tgproxy -page-only      keep the published list, write only the website again
 //
-//	tgproxy [flags]
-//
-// It runs the full pipeline: collect -> verify -> geo -> publish.
+// A proxy gets onto the list only if Telegram answered through it in every round.
 package main
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
+	"io/fs"
 	"log"
 	"net"
+	"net/http"
 	"os"
-	"sort"
+	"os/signal"
+	"slices"
+	"strconv"
+	"strings"
 	"time"
 
+	"github.com/zakky8/mtproto-proxy-pro/internal/blocked"
 	"github.com/zakky8/mtproto-proxy-pro/internal/geo"
+	"github.com/zakky8/mtproto-proxy-pro/internal/life"
 	"github.com/zakky8/mtproto-proxy-pro/internal/model"
 	"github.com/zakky8/mtproto-proxy-pro/internal/publish"
 	"github.com/zakky8/mtproto-proxy-pro/internal/reach"
+	"github.com/zakky8/mtproto-proxy-pro/internal/site"
 	"github.com/zakky8/mtproto-proxy-pro/internal/source"
 	"github.com/zakky8/mtproto-proxy-pro/internal/verify"
 )
 
+// Live is the published site. The list and the memory of the last run are read from there.
+var Live = site.Address()
+
+type config struct {
+	sources, out, geo, memory, list string
+	pageOnly                        bool
+	rounds, reach, limit, min       int
+	gap                             time.Duration
+	verify                          verify.Options
+}
+
 func main() {
-	var (
-		sourcesPath  = flag.String("sources", "sources.txt", "path to feed list")
-		outDir       = flag.String("out", ".", "directory for canonical output lists")
-		docsDir      = flag.String("docs", "docs", "directory for the website (gets proxies.json)")
-		geoPath      = flag.String("geo", "data/dbip-country-ipv4.csv", "path to IP->country CSV (downloaded if absent)")
-		statePath    = flag.String("state", ".state/history.json", "path to uptime history")
-		concurrency  = flag.Int("concurrency", 150, "parallel verification workers")
-		timeout      = flag.Duration("timeout", 6*time.Second, "per-proxy verification timeout")
-		limit        = flag.Int("limit", 0, "cap candidates (0 = no cap; useful for quick local runs)")
-		minHandshake = flag.Bool("handshake-only", false, "publish only proxies that passed a protocol handshake")
-		reachOn      = flag.Bool("reach", false, "test top FakeTLS proxies for reachability from inside censored countries (check-host.net)")
-		reachSample  = flag.Int("reach-sample", 80, "how many top FakeTLS proxies to in-country test when --reach is set")
-	)
+	var c config
+	flag.StringVar(&c.sources, "sources", "sources.txt", "file with the addresses of public proxy lists")
+	flag.StringVar(&c.out, "out", "public", "folder for the finished site")
+	flag.StringVar(&c.geo, "geo", "data/dbip-country-ipv4.csv", "table of countries, downloaded if it is missing")
+	flag.StringVar(&c.memory, "memory", Live+"history.json,.state/history.json", "where to look for the memory of earlier runs, first match wins")
+	flag.StringVar(&c.list, "list", Live+"proxies.json", "the finished list for -page-only, an address or a file")
+	flag.BoolVar(&c.pageOnly, "page-only", false, "take the published list and only write the website again")
+	flag.IntVar(&c.rounds, "rounds", 3, "how often every proxy must pass")
+	flag.DurationVar(&c.gap, "gap", 5*time.Minute, "pause between two rounds")
+	flag.IntVar(&c.reach, "reach", 40, "how many proxies are also tested from inside countries that block Telegram (0 = none), about 17 seconds each")
+	flag.IntVar(&c.limit, "limit", 0, "test only so many candidates (0 = all)")
+	flag.IntVar(&c.min, "min", 20, "fewer working proxies than this, or than a third of the last run, look like a fault: stop, and keep the published list")
+	flag.IntVar(&c.verify.Concurrency, "concurrency", 200, "tests at the same time")
+	flag.DurationVar(&c.verify.Timeout, "timeout", 10*time.Second, "time for one test")
 	flag.Parse()
 
-	cfg := config{
-		sourcesPath: *sourcesPath, outDir: *outDir, docsDir: *docsDir, geoPath: *geoPath,
-		statePath: *statePath, concurrency: *concurrency, timeout: *timeout, limit: *limit,
-		handshakeOnly: *minHandshake, reachOn: *reachOn, reachSample: *reachSample,
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	run := build
+	if c.pageOnly {
+		run = pageOnly
 	}
-	if err := run(cfg); err != nil {
+	if err := run(ctx, c); err != nil {
 		log.Fatalf("tgproxy: %v", err)
 	}
 }
 
-type config struct {
-	sourcesPath, outDir, docsDir, geoPath, statePath string
-	concurrency                                      int
-	timeout                                          time.Duration
-	limit                                            int
-	handshakeOnly                                    bool
-	reachOn                                          bool
-	reachSample                                      int
+func build(ctx context.Context, c config) error {
+	now := time.Now().UTC()
+	book, from, err := life.Load(ctx, strings.Split(c.memory, ",")...)
+	if err != nil {
+		return fmt.Errorf("the memory of the earlier runs cannot be read: %s: %w", from, err)
+	}
+	if book.Updated == "" { // right only as long as no list of this version is online
+		var d publish.Dataset
+		data, err := fetch(ctx, c.list)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		if err == nil && json.Unmarshal(data, &d) == nil && d.Rounds > 0 {
+			return fmt.Errorf("the list of %s is online, but its memory is missing: please try again in an hour", d.GeneratedAtUTC)
+		}
+	}
+	log.Printf("memory: %d proxies from %s", len(book.Proxies), or(from, "nowhere, this is the first run"))
+
+	sources, err := source.Load(c.sources)
+	if err != nil {
+		return err
+	}
+	list := collect(ctx, sources, c.limit, book, now)
+	if len(list) == 0 {
+		return fmt.Errorf("no candidates")
+	}
+	countries, err := geo.Load(ctx, c.geo)
+	if err != nil {
+		log.Printf("countries: %v (going on without)", err)
+	}
+
+	// The slow test from inside other countries runs while the rounds wait for each other.
+	var inside chan reach.Inside
+	alive, candidates := list, len(list)
+	least := max(1, c.min)
+	if c.limit == 0 {
+		least = max(least, book.Working()/3)
+	}
+	tests, passed, twins := map[string]int{}, map[string]int{}, map[string]string{}
+	for round := 1; round <= c.rounds; round++ {
+		if round > 1 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(c.gap):
+			}
+		}
+		results := verify.Round(ctx, alive, c.verify, nil)
+		summary(round, alive, results)
+		var next []model.Proxy
+		for i, r := range results {
+			p := alive[i]
+			tests[p.Key()]++
+			if !r.OK() {
+				continue
+			}
+			passed[p.Key()]++
+			if round == 1 {
+				p.LatencyMS, p.ReplyMS, p.Country, p.IP = r.ConnectMS, r.ReplyMS, countries.LookupIP(r.IP), r.IP.String()
+			}
+			p.LatencyMS, p.ReplyMS = min(p.LatencyMS, r.ConnectMS), min(p.ReplyMS, r.ReplyMS) // the best of all rounds
+			next = append(next, p)
+		}
+		if len(next) < least {
+			return fmt.Errorf("only %d proxies left after round %d, expected at least %d", len(next), round, least)
+		}
+		if alive = next; round == 1 {
+			alive, twins = unique(next, book, now)
+			candidates -= len(next) - len(alive)
+			log.Printf("%d of them are the same proxy under another name", len(next)-len(alive))
+		}
+		if round == 1 && c.reach > 0 {
+			inside = make(chan reach.Inside, 1)
+			go func(targets []reach.Target) { inside <- reach.Countries(ctx, targets, log.Printf) }(best(alive, book, now, c.reach))
+		}
+	}
+	for _, p := range list {
+		k := p.Key()
+		if kept, ok := twins[k]; ok { // the same proxy: it shares the result of the entry that went on
+			k = kept
+		}
+		book.Record(p.Key(), tests[k], passed[k], now)
+	}
+	var reached reach.Inside
+	if inside != nil {
+		reached = <-inside
+	}
+	for i := range alive {
+		p := &alive[i]
+		p.Status, p.LastChecked, p.ReachableFrom, p.Link = model.StatusOK, now.Format(time.RFC3339), reached.Open[place(*p)], p.HTTPSLink()
+		book.Apply(p, now)
+	}
+	book.Clean(now)
+
+	d := publish.New(alive, now.Format(time.RFC3339), c.rounds, candidates)
+	d.Inside = reached.Asked
+	if d.BlockedIn, err = blocked.Countries(ctx, now); err != nil {
+		log.Printf("OONI: %v (going on with the last known list)", err)
+		d.BlockedIn = blocked.Fallback
+	}
+	if err := publish.Write(c.out, d, book); err != nil {
+		return err
+	}
+	log.Printf("published %d of %d, %d for blocked countries, from inside %v: %v, Telegram is blocked in %v", d.Count, candidates, d.CensorshipResistant, d.Inside, d.ReachableFrom, d.BlockedIn)
+	return site.Write(c.out, d)
 }
 
-func run(cfg config) error {
-	sourcesPath, outDir, docsDir, geoPath, statePath := cfg.sourcesPath, cfg.outDir, cfg.docsDir, cfg.geoPath, cfg.statePath
-	concurrency, timeout, limit, handshakeOnly := cfg.concurrency, cfg.timeout, cfg.limit, cfg.handshakeOnly
-	ctx := context.Background()
-	now := time.Now().UTC().Format(time.RFC3339)
-
-	// 1. Collect.
-	urls := source.Load(sourcesPath)
-	log.Printf("collecting from %d sources...", len(urls))
-	candidates, results := source.Collect(ctx, urls)
+// collect joins the public lists with the proxies that worked in the last weeks.
+func collect(ctx context.Context, sources []string, limit int, book *life.Book, now time.Time) []model.Proxy {
+	list, results := source.Collect(ctx, sources)
 	for _, r := range results {
 		if r.Err != nil {
-			log.Printf("  source error: %s: %v", r.URL, r.Err)
+			log.Printf("source failed: %s: %v", r.URL, r.Err)
 		} else {
-			log.Printf("  %4d  %s", r.Count, r.URL)
+			log.Printf("%5d  %s", r.Count, r.URL)
 		}
 	}
-	log.Printf("collected %d unique candidates", len(candidates))
-	if limit > 0 && limit < len(candidates) {
-		candidates = candidates[:limit]
-		log.Printf("limited to %d candidates", len(candidates))
+	seen := map[string]bool{}
+	for _, p := range list {
+		seen[p.Key()] = true
 	}
-	if len(candidates) == 0 {
-		return fmt.Errorf("no candidates collected")
+	for _, p := range book.Alive(now) {
+		if !seen[p.Key()] {
+			seen[p.Key()], list = true, append(list, p)
+		}
 	}
+	slices.SortFunc(list, func(a, b model.Proxy) int { return strings.Compare(a.Key(), b.Key()) })
+	if limit > 0 && limit < len(list) { // every n-th, so that a short test sees all kinds
+		step, some := len(list)/limit, []model.Proxy(nil)
+		for i := 0; i < len(list) && len(some) < limit; i += step {
+			some = append(some, list[i])
+		}
+		list = some
+	}
+	log.Printf("%d candidates", len(list))
+	return list
+}
 
-	// 2. Geo dataset (best-effort).
-	geoDB, err := geo.Load(ctx, geoPath)
+// best picks the proxies for the slow test from inside. In turn it takes one that is hard to recognise, and one that
+// stands in such a country itself, because those can often be reached there. The longest living come first.
+func best(list []model.Proxy, book *life.Book, now time.Time, n int) []reach.Target {
+	list = slices.Clone(list)
+	for i := range list {
+		book.Apply(&list[i], now)
+	}
+	var disguised, local []model.Proxy
+	for _, p := range model.SortByLife(list) {
+		if p.FakeTLSDomain() != "" {
+			disguised = append(disguised, p)
+		} else if reach.DefaultNodes[p.Country] != nil {
+			local = append(local, p)
+		}
+	}
+	var out []reach.Target
+	seen := map[string]bool{}
+	for i := range max(len(disguised), len(local)) {
+		for _, l := range [][]model.Proxy{disguised, local} {
+			if i < len(l) && len(out) < n && !seen[place(l[i])] { // several proxies can share one door
+				seen[place(l[i])] = true
+				out = append(out, reach.Target{Key: place(l[i]), IP: l[i].IP, Port: l[i].Port})
+			}
+		}
+	}
+	return out
+}
+
+// unique keeps one entry for each proxy. The public lists carry many proxies several times: under several names of the
+// same server, or with several disguises for the same key. The entry with the best chance of a long life stays.
+func unique(list []model.Proxy, book *life.Book, now time.Time) ([]model.Proxy, map[string]string) {
+	list = slices.Clone(list)
+	for i := range list {
+		book.Apply(&list[i], now)
+	}
+	var out []model.Proxy
+	kept, twins := map[string]string{}, map[string]string{} // twins: dropped entry -> the one that stays
+	for _, p := range model.SortByLife(list) {
+		k := place(p) + " " + p.PlainKey()
+		if first, ok := kept[k]; ok {
+			twins[p.Key()] = first
+			continue
+		}
+		kept[k], out = p.Key(), append(out, p)
+	}
+	return out, twins
+}
+
+func place(p model.Proxy) string { return net.JoinHostPort(p.IP, strconv.Itoa(p.Port)) }
+
+func summary(round int, list []model.Proxy, results []verify.Result) {
+	kinds, total := map[string]map[string]int{}, map[string]int{}
+	for i, r := range results {
+		if kinds[r.Step] == nil {
+			kinds[r.Step] = map[string]int{}
+		}
+		kinds[r.Step][list[i].Type]++
+		total[list[i].Type]++
+	}
+	log.Printf("round %d: %d tested %v", round, len(list), total)
+	for _, s := range []string{verify.StepOK, verify.StepReply, verify.StepFront, verify.StepConnect, verify.StepName, verify.StepPrivate, verify.StepSecret} {
+		if kinds[s] != nil {
+			log.Printf("   %-28s %v", s, kinds[s])
+		}
+	}
+}
+
+// pageOnly copies the published files and writes the website around them. It takes seconds, not minutes.
+func pageOnly(ctx context.Context, c config) error {
+	var d publish.Dataset
+	data, err := fetch(ctx, c.list)
+	if errors.Is(err, fs.ErrNotExist) {
+		log.Print("there is no published list yet: testing everything")
+		return build(ctx, c)
+	}
 	if err != nil {
-		log.Printf("geo: %v (continuing without country data)", err)
+		return err
 	}
-
-	// 3. Verify.
-	log.Printf("verifying %d candidates (concurrency=%d, timeout=%s)...", len(candidates), concurrency, timeout)
-	var lastPct int
-	res := verify.Many(ctx, candidates, verify.Options{Concurrency: concurrency, Timeout: timeout}, func(done, total int) {
-		if pct := done * 100 / total; pct >= lastPct+10 {
-			lastPct = pct - pct%10
-			log.Printf("  verified %d/%d (%d%%)", done, total, pct)
-		}
-	})
-
-	// 4. Merge results, update history, build the verified set.
-	hist := publish.LoadHistory(statePath)
-	var verified []model.Proxy
-	ipByKey := map[string]net.IP{}
-	for i, p := range candidates {
-		r := res[i]
-		hist.Record(p.Key(), r.OK, now)
-		if !r.OK {
-			continue
-		}
-		if handshakeOnly && r.Status != model.StatusHandshakeOK {
-			continue
-		}
-		p.Status = r.Status
-		p.LatencyMS = r.LatencyMS
-		p.LastChecked = now
-		p.Country = geoDB.LookupIP(r.IP)
-		p.UptimePct = hist.Pct(p.Key())
-		p.Link = p.HTTPSLink()
-		ipByKey[p.Key()] = r.IP
-		verified = append(verified, p)
+	if err := json.Unmarshal(data, &d); err != nil {
+		return err
 	}
-	log.Printf("verified OK: %d / %d (%.1f%%)", len(verified), len(candidates), pct(len(verified), len(candidates)))
-
-	if len(verified) == 0 {
-		return fmt.Errorf("no proxies passed verification")
+	if d.Rounds == 0 {
+		log.Print("the published list comes from version 1, which only looked for open ports: testing everything")
+		return build(ctx, c)
 	}
-
-	// 4b. In-country reachability: test the most resistant proxies from inside
-	// censored networks (Iran/Russia/…). Best-effort and non-fatal.
-	if cfg.reachOn {
-		runReach(ctx, verified, ipByKey, cfg.reachSample)
+	book, from, err := life.Load(ctx, strings.Split(c.memory, ",")...)
+	if err != nil {
+		return fmt.Errorf("the memory of the earlier runs cannot be read: %s: %w", from, err)
 	}
-
-	// 4c. Resilience score for every proxy (after reach, so it counts).
-	for i := range verified {
-		verified[i].ComputeResilience()
+	if day := d.GeneratedAtUTC[:min(10, len(d.GeneratedAtUTC))]; book.Updated != day && (book.Updated != "" || strings.HasPrefix(c.list, "https://")) { // only a local file may come without a memory
+		return fmt.Errorf("the published list is of %s, but its memory is of %q: one of them comes from an old cache, please try again in an hour", day, book.Updated)
 	}
-
-	// 5. Publish + persist state.
-	if err := publish.Write(outDir, docsDir, verified, now); err != nil {
-		return fmt.Errorf("publish: %w", err)
+	if err := publish.Write(c.out, d, book); err != nil {
+		return err
 	}
-	if err := hist.Save(statePath); err != nil {
-		log.Printf("warning: could not save history: %v", err)
-	}
-
-	printSummary(verified)
-	return nil
+	log.Printf("kept the list of %s with %d proxies", d.GeneratedAtUTC, d.Count)
+	return site.Write(c.out, d)
 }
 
-// runReach tests the most censorship-resistant proxies (FakeTLS, fastest first)
-// for reachability from inside censored countries and records the result.
-func runReach(ctx context.Context, proxies []model.Proxy, ipByKey map[string]net.IP, sample int) {
-	var cands []model.Proxy
-	for _, p := range proxies {
-		if p.Type == model.TypeEE {
-			cands = append(cands, p)
-		}
+func fetch(ctx context.Context, source string) ([]byte, error) {
+	if !strings.HasPrefix(source, "https://") {
+		return os.ReadFile(source)
 	}
-	cands = model.SortByLatency(cands)
-	if sample > 0 && len(cands) > sample {
-		cands = cands[:sample]
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, life.Fresh(source), nil)
+	if err != nil {
+		return nil, err
 	}
-
-	var targets []reach.Target
-	for _, p := range cands {
-		if ip := ipByKey[p.Key()]; ip != nil {
-			targets = append(targets, reach.Target{Key: p.Key(), IP: ip.String(), Port: p.Port})
-		}
+	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
+	if err != nil {
+		return nil, err
 	}
-	if len(targets) == 0 {
-		return
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, fs.ErrNotExist
 	}
-	log.Printf("reach: in-country testing %d FakeTLS proxies (rate-limited, may take ~%dm)...",
-		len(targets), len(targets)*17/60+1)
-
-	results := reach.Check(ctx, targets, reach.Options{Log: log.Printf})
-	byKey := map[string][]string{}
-	for _, r := range results {
-		if len(r.Reachable) > 0 {
-			byKey[r.Key] = r.Reachable
-		}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("%s: status %d", source, resp.StatusCode)
 	}
-	for i := range proxies {
-		if cc, ok := byKey[proxies[i].Key()]; ok {
-			proxies[i].ReachableFrom = cc
-		}
-	}
+	return io.ReadAll(io.LimitReader(resp.Body, 32<<20))
 }
 
-func printSummary(proxies []model.Proxy) {
-	byCountry := map[string]int{}
-	handshake, resistant := 0, 0
-	reachBy := map[string]int{}
-	for _, p := range proxies {
-		byCountry[p.Country]++
-		if p.Status == model.StatusHandshakeOK {
-			handshake++
-		}
-		if p.IsCensorshipResistant() {
-			resistant++
-		}
-		for _, cc := range p.ReachableFrom {
-			reachBy[cc]++
-		}
+func or(s, other string) string {
+	if s == "" {
+		return other
 	}
-	type kv struct {
-		cc string
-		n  int
-	}
-	var top []kv
-	for cc, n := range byCountry {
-		top = append(top, kv{cc, n})
-	}
-	sort.Slice(top, func(i, j int) bool { return top[i].n > top[j].n })
-	if len(top) > 10 {
-		top = top[:10]
-	}
-	fmt.Fprintf(os.Stderr, "\npublished %d proxies (%d handshake_ok, %d censorship-resistant)\n", len(proxies), handshake, resistant)
-	fmt.Fprintf(os.Stderr, "top countries: ")
-	for _, e := range top {
-		fmt.Fprintf(os.Stderr, "%s=%d ", e.cc, e.n)
-	}
-	fmt.Fprintln(os.Stderr)
-	if len(reachBy) > 0 {
-		fmt.Fprintf(os.Stderr, "reachable from inside: ")
-		for cc, n := range reachBy {
-			fmt.Fprintf(os.Stderr, "%s=%d ", cc, n)
-		}
-		fmt.Fprintln(os.Stderr)
-	}
-}
-
-func pct(a, b int) float64 {
-	if b == 0 {
-		return 0
-	}
-	return float64(a) / float64(b) * 100.0
+	return s
 }

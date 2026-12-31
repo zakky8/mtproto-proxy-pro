@@ -34,12 +34,23 @@ type DB struct {
 	ranges []rng
 }
 
+var pause = 10 * time.Second // between two tries
+
 // Load returns a DB from path, downloading the dataset to path first if absent.
 // On any failure it returns a non-nil but empty DB whose Lookup always yields "??",
 // so geo is best-effort and never fatal to the pipeline.
 func Load(ctx context.Context, path string) (*DB, error) {
 	if _, err := os.Stat(path); err != nil {
-		if derr := download(ctx, DatasetURL, path); derr != nil {
+		derr := download(ctx, DatasetURL, path)
+		for try := 1; derr != nil && try < 4; try++ { // without the table every country stays unknown for a week
+			select {
+			case <-ctx.Done():
+				return &DB{}, ctx.Err()
+			case <-time.After(pause):
+			}
+			derr = download(ctx, DatasetURL, path)
+		}
+		if derr != nil {
 			return &DB{}, fmt.Errorf("geo dataset unavailable: %w", derr)
 		}
 	}

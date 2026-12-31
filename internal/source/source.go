@@ -16,24 +16,13 @@ import (
 	"github.com/zakky8/mtproto-proxy-pro/internal/parse"
 )
 
-// DefaultSources are public, community-maintained MTProto proxy feeds. Used when no
-// sources file is present. Verified live on 2026-06-23.
-var DefaultSources = []string{
-	"https://raw.githubusercontent.com/SoliSpirit/mtproto/master/all_proxies.txt",
-	"https://raw.githubusercontent.com/whoahaow/rjsxrd/main/source/config/tg_proxies.txt",
-	"https://raw.githubusercontent.com/kort0881/telegram-proxy-collector/main/verified/proxy_links_tme_clean.txt",
-	"https://raw.githubusercontent.com/ALIILAPRO/MTProtoProxy/main/mtproto.txt",
-	"https://raw.githubusercontent.com/Surfboardv2ray/TGProto/main/proxies.txt",
-	"https://raw.githubusercontent.com/V2RAYCONFIGSPOOL/TELEGRAM_PROXY_SUB/main/telegram_proxy_no5.txt",
-	"https://raw.githubusercontent.com/pengvench/MTProxyAutoSwitch/main/list/all_list.txt",
-}
+const most = 5000 // entries from one list
 
-// Load reads feed URLs from path (one per line, '#' comments). Falls back to
-// DefaultSources when the file is absent or empty.
-func Load(path string) []string {
+// Load reads the addresses of the lists from a file, one per line, with '#' for comments.
+func Load(path string) ([]string, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return DefaultSources
+		return nil, err
 	}
 	defer f.Close()
 
@@ -47,9 +36,9 @@ func Load(path string) []string {
 		urls = append(urls, line)
 	}
 	if len(urls) == 0 {
-		return DefaultSources
+		return nil, fmt.Errorf("%s contains no address", path)
 	}
-	return urls
+	return urls, sc.Err()
 }
 
 // Result reports what a single feed produced.
@@ -79,6 +68,9 @@ func Collect(ctx context.Context, urls []string) ([]model.Proxy, []Result) {
 			proxies, err := fetch(ctx, client, u)
 			mu.Lock()
 			defer mu.Unlock()
+			if len(proxies) > most { // no single list may use up the time for all others
+				proxies, err = proxies[:most], fmt.Errorf("has %d entries, only the first %d are used", len(proxies), most)
+			}
 			results[i] = Result{URL: u, Count: len(proxies), Err: err}
 			for _, p := range proxies {
 				if k := p.Key(); !seen[k] {
@@ -97,7 +89,7 @@ func fetch(ctx context.Context, client *http.Client, url string) ([]model.Proxy,
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", "mtproto-proxy-pro/1.0 (+https://github.com/zakky8/mtproto-proxy-pro)")
+	req.Header.Set("User-Agent", "mtproto-proxy-pro/2.0 (+https://github.com/zakky8/mtproto-proxy-pro)")
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err

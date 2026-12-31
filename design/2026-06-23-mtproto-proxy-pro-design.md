@@ -1,5 +1,7 @@
 # mtproto-proxy-pro — Design Spec
 
+> This is the plan of version 1. Version 2 replaced it on 31 December 2026. The README describes what the program does today.
+
 **Date:** 2026-06-23
 **Status:** Approved
 **Owner:** zakky8

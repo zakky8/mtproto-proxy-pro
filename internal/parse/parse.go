@@ -9,6 +9,8 @@
 package parse
 
 import (
+	"encoding/base64"
+	"encoding/hex"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -18,7 +20,7 @@ import (
 )
 
 // linkRe extracts proxy links embedded anywhere in a line.
-var linkRe = regexp.MustCompile(`(?i)(?:tg://proxy\?|https?://t\.me/proxy\?)[^\s"'<>]+`)
+var linkRe = regexp.MustCompile(`(?i)(?:tg://proxy\?|\b(?:t|telegram)\.(?:me|dog)/proxy\?)[^\s"'<>]+`)
 
 // tripletRe matches HOST:PORT:SECRET or HOST PORT SECRET anywhere in a line.
 var tripletRe = regexp.MustCompile(`(?i)([a-z0-9.\-]+)[\s:]+(\d{2,5})[\s:]+([0-9a-f]{32,})`)
@@ -36,7 +38,7 @@ func Line(line string) []model.Proxy {
 		if !ok {
 			return
 		}
-		p.Secret = strings.ToLower(strings.TrimSpace(p.Secret))
+		p.Secret = hexSecret(strings.TrimSpace(p.Secret))
 		// Normalize the host: Telegram is picky about trailing dots and casing in
 		// deep links, and scraped lists often carry "Host.Example." verbatim.
 		p.Server = strings.ToLower(strings.TrimRight(strings.TrimSpace(p.Server), "."))
@@ -94,6 +96,20 @@ func fromLink(link string) (model.Proxy, bool) {
 		Port:   port,
 		Secret: v.Get("secret"),
 	}, true
+}
+
+// hexSecret gives every secret the same form. Many links carry it in base64 ("7g..." for FakeTLS, "3Q..." for dd, 22 characters for a plain key).
+func hexSecret(s string) string {
+	low := strings.ToLower(s)
+	if _, err := hex.DecodeString(low); err == nil {
+		return low
+	}
+	for _, enc := range []*base64.Encoding{base64.RawURLEncoding, base64.RawStdEncoding} {
+		if b, err := enc.DecodeString(strings.TrimRight(strings.ReplaceAll(s, " ", "+"), "=")); err == nil && (len(b) == 16 || len(b) == 17 && b[0] == 0xdd || len(b) > 17 && b[0] == 0xee) {
+			return hex.EncodeToString(b)
+		}
+	}
+	return low // Validate refuses it
 }
 
 func fromTriplet(host, port, secret string) (model.Proxy, bool) {

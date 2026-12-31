@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Add a proxy or a list
+    url: https://github.com/zakky8/mtproto-proxy-pro#run-your-own-list
+    about: Proxies and lists from others are not added here. This shows how to run your own list.

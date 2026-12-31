@@ -5,8 +5,8 @@
 // in Iran or Russia. A single-location verifier cannot tell the difference; probes
 // physically located in those countries can.
 //
-// Everything here is best-effort and non-fatal. A network error, a missing probe,
-// or a rate-limit response yields "untested" — never a false "blocked" verdict.
+// Everything here is best-effort and never fatal. A network error, a missing computer or a rate limit
+// means "not tested", never "blocked".
 package reach
 
 import (
@@ -27,7 +27,6 @@ import (
 var DefaultNodes = map[string][]string{
 	"IR": {"ir5.node.check-host.net", "ir7.node.check-host.net", "ir8.node.check-host.net", "ir9.node.check-host.net", "ir2.node.check-host.net"},
 	"RU": {"ru1.node.check-host.net", "ru2.node.check-host.net", "ru3.node.check-host.net"},
-	"VN": {"vn1.node.check-host.net"},
 }
 
 // Target is a proxy endpoint to test.
@@ -41,6 +40,7 @@ type Target struct {
 type Result struct {
 	Key       string
 	Reachable []string
+	Asked     []string // countries whose computers gave a verdict, good or bad
 }
 
 // Options tunes a reachability run.
@@ -68,7 +68,7 @@ func (o Options) withDefaults() Options {
 		o.PerCheck = 20 * time.Second
 	}
 	if o.Budget <= 0 {
-		o.Budget = 25 * time.Minute
+		o.Budget = 20 * time.Minute
 	}
 	if o.HTTPClient == nil {
 		o.HTTPClient = &http.Client{Timeout: 25 * time.Second}
@@ -79,7 +79,7 @@ func (o Options) withDefaults() Options {
 	return o
 }
 
-const apiBase = "https://check-host.net"
+var apiBase = "https://check-host.net"
 
 // Check tests each target serially (rate limits forbid parallelism) and returns
 // per-target reachability. Targets are processed until the budget is exhausted.
@@ -102,23 +102,45 @@ func Check(ctx context.Context, targets []Target, opts Options) []Result {
 			opts.Log("reach: budget reached after %d/%d targets", i, len(targets))
 			break
 		}
-		ccs := checkOne(ctx, opts, t, nodes)
+		next := time.After(time.Duration(opts.PaceSec) * time.Second)
+		ccs, asked := checkOne(ctx, opts, t, nodes)
 		tested++
 		if len(ccs) > 0 {
 			reachableCount++
 		}
-		out = append(out, Result{Key: t.Key, Reachable: ccs})
+		out = append(out, Result{Key: t.Key, Reachable: ccs, Asked: asked})
 
 		if i < len(targets)-1 {
 			select {
 			case <-ctx.Done():
 				return out
-			case <-time.After(time.Duration(opts.PaceSec) * time.Second):
+			case <-next:
 			}
 		}
 	}
 	opts.Log("reach: tested %d targets, %d reachable from >=1 censored country", tested, reachableCount)
 	return out
+}
+
+// Inside is what the test found out.
+type Inside struct {
+	Open  map[string][]string // proxy -> countries from which its port was open
+	Asked []string            // countries whose computers took part
+}
+
+// Countries runs Check and sorts the answers by proxy.
+func Countries(ctx context.Context, targets []Target, log func(string, ...any)) Inside {
+	in, asked := Inside{Open: map[string][]string{}}, map[string]bool{}
+	for _, r := range Check(ctx, targets, Options{Log: log}) {
+		if len(r.Reachable) > 0 {
+			in.Open[r.Key] = r.Reachable
+		}
+		for _, c := range r.Asked {
+			asked[c] = true
+		}
+	}
+	in.Asked = ccList(asked)
+	return in
 }
 
 // startResponse is the JSON returned when a check is created.
@@ -130,7 +152,7 @@ type startResponse struct {
 	Permanent string              `json:"permanent_link"`
 }
 
-func checkOne(ctx context.Context, opts Options, t Target, nodes []string) []string {
+func checkOne(ctx context.Context, opts Options, t Target, nodes []string) (open, asked []string) {
 	host := fmt.Sprintf("%s:%d", t.IP, t.Port)
 
 	// Start the check (retry once on rate-limit). sr is declared per-attempt so a
@@ -147,48 +169,48 @@ func checkOne(ctx context.Context, opts Options, t Target, nodes []string) []str
 		body, err := getJSON(ctx, opts.HTTPClient, u)
 		if err != nil {
 			opts.Log("reach: start error for %s: %v", host, err)
-			return nil
+			return nil, nil
 		}
 		if strings.Contains(string(body), "limit_exceeded") {
 			opts.Log("reach: rate-limited, backing off")
 			select {
 			case <-ctx.Done():
-				return nil
+				return nil, nil
 			case <-time.After(20 * time.Second):
 			}
 			continue
 		}
 		if err := json.Unmarshal(body, &attemptSR); err != nil || attemptSR.RequestID == "" {
 			opts.Log("reach: bad start response for %s", host)
-			return nil
+			return nil, nil
 		}
 		sr = attemptSR
 		break
 	}
 	if sr.RequestID == "" {
-		return nil
+		return nil, nil
 	}
 
 	// Map accepted node -> country code.
 	nodeCC := map[string]string{}
 	for node, info := range sr.Nodes {
-		if len(info) > 0 {
+		if len(info) > 0 && opts.Nodes[strings.ToUpper(info[0])] != nil { // only the countries that we asked for
 			nodeCC[node] = strings.ToUpper(info[0])
 		}
 	}
 	if len(nodeCC) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	// Poll for results until every accepted node has reported or we time out.
 	resURL := apiBase + "/check-result/" + sr.RequestID
 	checkDeadline := time.Now().Add(opts.PerCheck)
-	connected := map[string]bool{} // cc -> reachable
+	connected, answered := map[string]bool{}, map[string]bool{} // by country
 
 	for time.Now().Before(checkDeadline) {
 		select {
 		case <-ctx.Done():
-			return ccList(connected)
+			return ccList(connected), ccList(answered)
 		case <-time.After(opts.PollEvery):
 		}
 
@@ -208,6 +230,7 @@ func checkOne(ctx context.Context, opts Options, t Target, nodes []string) []str
 				pending = true
 				continue
 			}
+			answered[cc] = true
 			if nodeConnected(val) {
 				connected[cc] = true
 			}
@@ -216,7 +239,7 @@ func checkOne(ctx context.Context, opts Options, t Target, nodes []string) []str
 			break
 		}
 	}
-	return ccList(connected)
+	return ccList(connected), ccList(answered)
 }
 
 // nodeConnected reports whether a check-result node value indicates a successful
@@ -248,8 +271,8 @@ func getJSON(ctx context.Context, client *http.Client, u string) ([]byte, error)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Accept", "application/json") // mandatory — else returns HTML
-	req.Header.Set("User-Agent", "mtproto-proxy-pro/1.0 (+https://github.com/zakky8/mtproto-proxy-pro)")
+	req.Header.Set("Accept", "application/json") // mandatory, else returns HTML
+	req.Header.Set("User-Agent", "mtproto-proxy-pro/2.0 (+https://github.com/zakky8/mtproto-proxy-pro)")
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
