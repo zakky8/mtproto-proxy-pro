@@ -135,3 +135,5 @@ These are **public** proxies aggregated from open sources, provided **as is** wi
 <div align="center">
 <sub>Keywords: free telegram proxy · mtproto proxy · telegram proxy list 2026 · working telegram proxies · telegram proxy server · bypass telegram censorship · прокси для телеграм · پروکسی تلگرام</sub>
 </div>
+
+Made by ZAKKY, [teamzakky.com](https://teamzakky.com/mtproto-proxy-pro).
